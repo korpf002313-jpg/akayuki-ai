@@ -38,6 +38,7 @@ BLADE_NET = MODELS / "blade_net.pt"
 COACH_NET = MODELS / "model.pt"
 DUEL_NET = MODELS / "duel.pt"
 AGENT_NET = MODELS / "agent.pt"
+ANTICIP_V1 = MODELS / "anticip_v1"           # anticipation net (Prompt 6): model.pt + metrics.json
 LAPTOP_MODELS = MODELS / "laptop"
 DEPTH_MODEL = MODELS / "depth_anything"     # Depth Anything V2 Small (Apache-2.0): distance teacher
 

@@ -9,6 +9,9 @@ env/
 # Regenerable / scratch (kept locally, not in git)
 dist/
 debug/
+# decoded clip crops for the anticipation net (akayuki_anticip_train.py rebuilds them from clips/*.tar)
+crops_v1.npy
+crops_v1_index.json
 *.engine
 *.cache
 

@@ -55,6 +55,8 @@ labels), 5, 9. Open: 3c (train the fighter model once I've labelled), 4, 2 (redu
 6, 7, 8. Order from here: **4 now** (in parallel with my labelling), then 3c, then 6, then 7 and 8.
 Prompt 6 needs 3c (keypoints for zones) and 4 (blood bar and poise for contact labels); Prompt 7
 needs 4 and 6; Prompt 8 needs 6. Code for 6 can be written before then, but its metrics can't.
+Prompt 6 code is written (5 Dec 2026, docs/anticipation_v1.md: labeller, net, training, encoder
+comparison, tests t26/t27, proven on synthetic sessions); its real metrics still wait for 3c and 4.
 Training, the replay bench and anything with my recordings run on my PC (GPU, data, Studio);
 cloud threads get the code and the LFS data except the videos (see .lfsconfig).
 
