@@ -102,13 +102,14 @@ with tempfile.TemporaryDirectory() as td:
     q = A.scan(coach=False)
     jobs = A.load_jobs()
     titles = [j["title"] for j in jobs]
-    check(titles == ["Tag check", "HUD read"] + [t for t, _ in A.NIGHT_CHAIN],
-          "a closed session queues tag check, HUD read, then night's steps in night's order")
-    chain = jobs[2:]
+    check(titles == ["Tag check", "Footage check", "HUD read"] + [t for t, _ in A.NIGHT_CHAIN]
+          and jobs[2]["deps"] == [jobs[1]["id"]],
+          "a closed session queues tag check, footage check, HUD read (after it), then night's steps in night's order")
+    chain = jobs[3:]
     check(all(chain[i]["deps"] == [chain[i - 1]["id"]] for i in range(1, len(chain))) and chain[0]["deps"] == [],
           "each night step waits for the one before")
-    check([j["kind"] for j in chain] == [k for _, k in A.NIGHT_CHAIN] and jobs[0]["kind"] == jobs[1]["kind"] == "cpu",
-          "slots: HUD read / tag check / laptop bundle on CPU, the rest on the GPU")
+    check([j["kind"] for j in chain] == [k for _, k in A.NIGHT_CHAIN] and jobs[0]["kind"] == jobs[1]["kind"]
+          == jobs[2]["kind"] == "cpu", "slots: tag / footage check, HUD read, laptop bundle on CPU, the rest on the GPU")
     check(all(j["cmd"][1].endswith("akayuki_night.py") and j["cmd"][2:4] == ["--step", j["title"]] for j in chain),
           "night's steps run as  akayuki_night.py --step <title>")
     check(A.scan(coach=False) == [] and len(A.load_jobs()) == len(jobs), "the same session never queues twice")
@@ -116,9 +117,9 @@ with tempfile.TemporaryDirectory() as td:
     touch(P.VIDEO / "session_20300102_200000.times.npy")
     A.scan(coach=False)
     jobs2 = A.load_jobs()
-    check(len(jobs2) == len(jobs) + 2 and sum(1 for j in jobs2 if j["title"] == "Coach + sword model") == 1
+    check(len(jobs2) == len(jobs) + 3 and sum(1 for j in jobs2 if j["title"] == "Coach + sword model") == 1
           and any(j.get("dirty") for j in jobs2 if j["title"] == "Coach + sword model"),
-          "a second session while night's steps are still queued: its own 2 jobs, the chain is coalesced")
+          "a second session while night's steps are still queued: its own 3 jobs, the chain is coalesced")
 
     # 2. unfinished sessions don't queue
     v2 = P.SESSIONS / "20300103_1"

@@ -946,7 +946,8 @@ The five open questions were answered on 11 Dec 2026 (table at the top). Where e
 | M1 | done (12 Dec 2026) | `claude/project-thread-rli839` (PR after 11) | notes below |
 | M2 | done (12 Dec 2026) | `claude/project-thread-rli839` (PR after 12) | notes below |
 | M3 | done (12 Dec 2026; your real GPU run passed) | `claude/project-thread-rli839` (PR 14) | notes below |
-| M4 | code done (12 Dec 2026); the ext_* test and the BladeNet check need your GPU | `claude/project-thread-rli839` (PR after 14) | notes below |
+| M4 | done (16 Dec 2026: your ext-test run; pro-video labels off) | `claude/project-thread-rli839` (PRs 15, 16) | notes below |
+| M5 | code done (18 Dec 2026); the 48 h run needs your PC | `claude/project-thread-rli839` (PR after 16) | notes below |
 
 **Checked on your Windows PC (12 Dec):** t48 passes on `.venv-live` 3.13.17 and `.venv-lab` 3.15.2.
 GPU `evaluate_like_coach`: F1 0.314 (precision 0.282) in both modes; the cloud CPU run gave 0.312 (one
@@ -1125,3 +1126,48 @@ baseline is a BladeNet trained in frozen mode.
   to version folders yet (its sibling edits haven't landed); the coach / sword model keep night's
   current gate.
 - **Tests:** t52 passes on 3.13.18 and 3.15.0b4; t31, t32, t36, t44, t48-t51 still pass on both.
+- **Decision 1 result (your ext-test, 16 Dec, GPU):** the 81 pro-video hand labels are **off** for
+  BladeNet training. With them, F1 on the frozen frames rose only ~0.005 per seed (seed 0 0.325 ->
+  0.330, seed 1 0.312 -> 0.317; CIs about -0.10..+0.11), below the 0.01 gain the gate asks for.
+  `data/blade_frames/training_filters.json` holds the decision (your commit 6276ce6). Re-test when there
+  are 1,224 hand labels (979 at the test); before that `ext-test` repeats unless `--force`.
+
+### M5 notes (18 Dec 2026)
+
+- **The button:** "Learning: ON / OFF" in both launchers (Qt: the chip left of the model picker; classic:
+  a bar under the header), with the one status line and the newest report line on hover / beside it,
+  refreshed every 5 s. Pressing it starts `tools/akayuki_always.py --on` with `.venv-lab` as its own
+  detached process, so closing the launcher leaves it running; pressing again writes the switch off.
+  Same from a terminal: `--on`, `--off`, `--status`; a `reports/always/STOP` file still works and now
+  also switches it off.
+- **Switch and restarts:** `reports/always/switch.json` (on/off, boot time, parent pid). After a reboot
+  (new boot time) it reads "off: was on when the PC restarted, press to resume"; a parent that died
+  reads "off: stopped unexpectedly". The `--on` parent restarts a crashed supervisor after 5 s; the 3rd
+  crash within an hour switches it off ("crashed 3 times in an hour") and the run report has the
+  tracebacks. A job running at switch-off is stopped within a few seconds, queued again, and the next
+  switch-on names it.
+- **Watchdog:** `heartbeat.json` every 30 s (state, job, why it waits). A job whose log doesn't grow for
+  10 min is killed and queued once more, failed the second time. A killed job still alive 30 s later is
+  hung; for a GPU job that sets the GPU-error hold ("may be hung, reboot"). Windows is kept awake
+  (`SetThreadExecutionState`) only while a job runs.
+- **Disk:** at least 10 GB free before each job, else jobs wait and the heartbeat says what uses the
+  space. The loop's own folders have a 30 GB budget, pruned in this order: frame cache
+  (`debug/frame_cache`), staging of finished jobs (their `result.json` kept), rejected challenger
+  weights beyond the newest 5 (champion, past champions and every `metrics.json` kept), backups beyond
+  5 per model (a damaged copy is kept). Footage and labels are never touched.
+- **Unusable footage (decision 3):** each new video gets a "Footage check" job
+  (`tools/akayuki_footage.py check --move`) before HUD read: a video is moved to `data/unusable/` (with
+  its `.times.npy`; the npz and meta.json stay) only if no frame decodes, or not one frame sampled
+  every 2 s is in-game (colour and the HUD bar; it stops after 3 in-game frames). Moved files are
+  deleted 14 days later unless you move them back; `akayuki_footage.py list` shows them. An `.mp4`
+  cut off before its index was written can't be read by this repo's video reader at all, so it counts
+  as unusable; a cut-off `.mkv` keeps the frames before the cut and stays.
+- **Reports:** `reports/always/morning_<date>.md` at 07:30 (while on) and `run_<date>_<time>.md` at each
+  switch-off, with every section of 6; pseudo-label precision (M8), drift (M7) and the review queue
+  (M11) say "not built yet". Job logs older than 30 days are removed; `supervisor.log` rotates at 10 MB.
+- **Measured here (cloud):** the footage check calls the held-out mp4 usable (3 in-game frames found
+  straight away; a full pass found 250 of 281 sampled frames in-game). The other session videos are
+  LFS pointers in this clone.
+- **Tests:** t53 (41 checks) passes on 3.13.18 and 3.15.0b4; t32, t44, t48-t52 still pass on both
+  (t50 updated for the footage-check job). `t_launcher_qt.py`: the same 10 cloud-only failures (no
+  venvs) before and after. Not run here: the button on Windows, keep-awake, the 48 h run.

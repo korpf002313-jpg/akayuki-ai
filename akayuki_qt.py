@@ -1071,6 +1071,11 @@ def run_ui(shot=None, snow=True, motion=True, online=True):
             sb = QHBoxLayout()
             sb.setSpacing(12)
             sb.setAlignment(Qt.AlignmentFlag.AlignBottom)
+            self.learn = button("Always-on learning", "chip", self.toggle_learning, 9)
+            self.learn.setToolTip("Always-on learning: learns from your new sessions in the background while "
+                                  "it's on. It keeps running when you close the launcher and stays off after "
+                                  "a reboot. Press again to switch it off.")
+            sb.addWidget(self.learn, 0, Qt.AlignmentFlag.AlignBottom)
             self.chip = button("", "chip", self.toggle_models, 9)
             self.chip.setToolTip("The model every tool started from here uses  (Ctrl+M)")
             sb.addWidget(self.chip, 0, Qt.AlignmentFlag.AlignBottom)
@@ -1268,6 +1273,10 @@ def run_ui(shot=None, snow=True, motion=True, online=True):
             self.motion_timer.timeout.connect(self.motion_tick)
             self.apply_filter()
             self.refresh_all()
+            self.learn_timer = QTimer(self)             # always-on learning: the button's state line
+            self.learn_timer.timeout.connect(self.paint_learning)
+            self.learn_timer.start(5000)
+            QTimer.singleShot(200, self.paint_learning)
             self.poll_timer = QTimer(self)
             self.poll_timer.timeout.connect(self.poll)
             self.poll_timer.start(60)
@@ -1335,6 +1344,27 @@ def run_ui(shot=None, snow=True, motion=True, online=True):
             self.chip.setText(f"◆   {name}    ▾")
             self.model_lab.setText(f"<span style='color:{SAKURA}'>◆</span>&nbsp; MODEL&nbsp; "
                                    f"<span style='color:{FAINT}'>{name}{ver}</span>")
+
+        def paint_learning(self):
+            """the always-on loop's button: ON / OFF and its one status line (tools/akayuki_always.py)"""
+            try:
+                import akayuki_always as LOOP
+                on, line, rep = LOOP.switch_state()["on"], LOOP.status_line(), LOOP.report_line()
+            except Exception as e:  # noqa: BLE001  (the launcher never breaks over this)
+                on, line, rep = False, f"Learning: status unreadable ({type(e).__name__})", ""
+            self.learn.setText(("●   " if on else "○   ") + ("Learning: ON" if on else "Learning: OFF"))
+            self.learn.setToolTip(line + (f"\n{rep}" if rep else "") + "\n\nPress to switch it "
+                                  + ("off." if on else "on. It keeps running when you close the launcher "
+                                     "and stays off after a reboot."))
+
+        def toggle_learning(self):
+            try:
+                import akayuki_always as LOOP
+                now = LOOP.toggle()
+                self.toast.pop("Always-on learning switched " + now.upper())
+            except Exception as e:  # noqa: BLE001
+                self.toast.pop(f"Couldn't switch always-on learning: {e}", WARN)
+            QTimer.singleShot(1500, self.paint_learning)
 
         def toggle_models(self):
             if self.menu.isVisible() and self.menu.scrim.isVisible():
