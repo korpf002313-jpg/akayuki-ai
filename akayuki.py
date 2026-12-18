@@ -639,6 +639,42 @@ def run_ui(shot=None):
 
     hdr.bind("<Configure>", draw_header)
 
+    # ---- always-on learning: one button (always-on design 6, your decision 4) ----
+    learn_bar = tk.Frame(root, bg=INK)
+    learn_bar.pack(fill="x", side="top", padx=px(14), pady=(px(4), 0))
+    learn_lab = tk.Label(learn_bar, text="", bg=INK, fg=DIM, font=(UI, 9), anchor="w")
+
+    def learn_loop():
+        sys.path.insert(0, str(TOOLS))
+        import akayuki_always
+        return akayuki_always
+
+    def learn_paint():
+        try:
+            A = learn_loop()
+            on = A.switch_state()["on"]
+            line = A.status_line()
+            rep = A.report_line()
+        except Exception as e:  # noqa: BLE001  (the launcher never breaks over this)
+            on, line, rep = False, f"Learning: status unreadable ({type(e).__name__})", ""
+        restyle(learn_btn, "Always-on learning: ON" if on else "Always-on learning: OFF", "stop" if on else "ghost")
+        learn_lab.configure(text=line + (f"   ·   {rep}" if rep else ""), fg=GOOD if on else DIM)
+
+    def learn_toggle():
+        try:
+            learn_loop().toggle()
+        except Exception as e:  # noqa: BLE001
+            learn_lab.configure(text=f"couldn't switch the loop: {e}", fg=BAD)
+        root.after(1500, learn_paint)
+
+    def learn_poll():
+        learn_paint()
+        root.after(5000, learn_poll)
+    learn_btn = button(learn_bar, "Always-on learning", learn_toggle, kind="ghost", size=9, padx=10, pady=3)
+    learn_btn.pack(side="left")
+    learn_lab.pack(side="left", padx=px(10), fill="x", expand=True)
+    root.after(200, learn_poll)
+
     body = tk.PanedWindow(root, orient="horizontal", bg=INK, sashwidth=px(6), bd=0, sashrelief="flat")
     body.pack(fill="both", expand=True, padx=px(14), pady=(px(6), px(14)))
 

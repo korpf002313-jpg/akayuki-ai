@@ -11,14 +11,26 @@ steps with --step.
     python tools/akayuki_always.py --once --force  ... night's steps run even if their inputs haven't changed
     python tools/akayuki_always.py --once --no-gpu CPU jobs only
     python tools/akayuki_always.py --watch         keep sweeping every 60 s until Ctrl+C or reports/always/STOP
-    python tools/akayuki_always.py --status        the queue, what ran, untagged sessions
+    python tools/akayuki_always.py --status        the switch, the queue, what ran, untagged sessions
+    python tools/akayuki_always.py --on            switch the loop on (= the launcher's "Always-on learning"
+                                                   button): runs until --off / the button / reports/always/STOP;
+                                                   closing the launcher doesn't stop it; a reboot leaves it off
+    python tools/akayuki_always.py --off           switch it off: the running job is stopped and queued again
+
+M5 (design 6): --on is a thin parent that runs the supervisor (--watch) as its child and restarts it
+after a crash (3 crashes in an hour: switched off, tracebacks in the run report). The supervisor
+writes heartbeat.json every 30 s, kills a job that prints nothing for 10 min (queued again once), holds
+GPU jobs if a killed GPU job won't die (hung driver: reboot), keeps Windows awake only while a job runs,
+checks free disk before every job and keeps its own folders under a 30 GB budget (never your footage),
+moves completely unusable footage to data/unusable/ (deleted 14 days later unless you move it back),
+and writes reports/always/morning_<date>.md at 07:30 and a run report at every switch-off.
 
 GPU jobs (M3): one at a time under reports/always/gpu.lease. None starts, and a running one is killed
 and queued again, while Roblox is open or running, the coach's window is open (checked every 5 s), or
 a coach / bot / duel process or a whole night-school run of this project runs (command lines, every
 15 s). A whole night run takes the same lease itself. The first CUDA error (exit 4, or CUDA words in a crashed GPU job's log) writes
 reports/always/gpu_error.json and holds all GPU jobs for the rest of this run; CPU jobs carry on; the
-next start of the supervisor clears it. No launcher button yet (M5).
+next start of the supervisor clears it.
 
 Safety: this file imports only the standard library and akayuki_paths. It never imports torch and
 never sends input (t50 checks both). The supervisor is the only writer of reports/always/jobs/*.json;
@@ -33,6 +45,8 @@ import hashlib
 import json
 import os
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -465,6 +479,11 @@ def hud_cmd(video):
     return [lab_python(), str(HERE / "hud.py"), "read", str(video)]
 
 
+def footage_cmd(video):
+    """is the video Akayuki footage at all? Completely unusable ones are moved to data/unusable/ (design 6)"""
+    return [lab_python(), str(HERE / "akayuki_footage.py"), "check", "--move", str(video)]
+
+
 def task_cmd(task, *args):
     return [sys.executable, str(pathlib.Path(__file__).resolve()), "--task", task, *map(str, args)]
 
@@ -481,8 +500,10 @@ def scan(catchup=False, now=None, coach=None):
         jobs = [enqueue("Tag check", "cpu", task_cmd("tag_check", sid), key=f"tag:{sid}", session=sid,
                         why=f"new session {sid}")]
         if info["video"]:
-            jobs.append(enqueue("HUD read", "cpu", hud_cmd(info["video"]), key=f"hud:{sid}", session=sid,
-                                why=f"new session {sid}"))
+            fc = enqueue("Footage check", "cpu", footage_cmd(info["video"]), key=f"footage:{sid}", session=sid,
+                         why=f"new session {sid}")
+            jobs += [fc, enqueue("HUD read", "cpu", hud_cmd(info["video"]), key=f"hud:{sid}", session=sid,
+                                 deps=[fc["id"]], why=f"new session {sid}")]
         seen[sid] = {"kind": info["kind"], "found": _stamp(now), "jobs": [j["id"] for j in jobs]}
         queued.append(f"session {sid} ({info['kind']})")
     if new or catchup:
@@ -588,6 +609,10 @@ def run_job(j, boot=None):
         j.update(state="done", result="skipped: output already up to date", ended=_stamp())
         save_job(j)
         return j
+    if j["title"] in ("HUD read", "Footage check") and not pathlib.Path(j["cmd"][-1]).exists():
+        j.update(state="done", result="skipped: video no longer there (moved to data/unusable?)", ended=_stamp())
+        save_job(j)
+        return j
     if j["title"] == "HUD read" and P.is_lfs_pointer(pathlib.Path(j["cmd"][-1])):
         j.update(state="failed", result="video not downloaded (Git LFS pointer): git lfs pull it first",
                  ended=_stamp())
@@ -607,29 +632,75 @@ def run_job(j, boot=None):
                  attempt=j.get("attempt", 0) + 1)
         save_job(j)
         gpu = j["kind"] == "gpu"
-        timed_out, yielded, read_at = False, None, t0 + GPU_READING_AT_S
-        while True:
-            try:
-                code = proc.wait(timeout=PLAY_CHECK_S if gpu else 1.0)
-                break
-            except subprocess.TimeoutExpired:
-                pass
-            if _now() - t0 > JOB_LIMIT_S[j["kind"]]:
-                timed_out = True
-            elif gpu:
-                yielded = playing()
-                if not yielded and _now() >= read_at and "gpu_reading" not in j:
-                    j["gpu_reading"] = gpu_reading()
-            if timed_out or yielded or (P.ALWAYS / "STOP").exists():
-                kill_tree(proc.pid)               # the job and its children (outputs are staged: safe)
-                code = proc.wait()
-                break
-        if gpu and "gpu_reading" not in j:
+        timed_out, yielded, stopped, silent, hung = False, None, None, False, False
+        read_at, play_at = t0 + GPU_READING_AT_S, t0 + PLAY_CHECK_S
+        last_size, last_change = -1, t0
+        keep_awake(True)
+        try:
+            while True:
+                try:
+                    code = proc.wait(timeout=1.0)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                now = _now()
+                beat("running", job=j)
+                try:
+                    size = log.stat().st_size
+                except OSError:
+                    size = last_size
+                if size != last_size:
+                    last_size, last_change = size, now
+                if now - t0 > JOB_LIMIT_S[j["kind"]]:
+                    timed_out = True
+                elif now - last_change > SILENT_S:
+                    silent = True                  # no progress line for SILENT_S: stuck (watchdog, design 6)
+                elif gpu and now >= play_at:
+                    play_at = now + PLAY_CHECK_S
+                    yielded = playing()
+                    if not yielded and now >= read_at and "gpu_reading" not in j:
+                        j["gpu_reading"] = gpu_reading()
+                stopped = stop_reason()
+                if timed_out or silent or yielded or stopped:
+                    kill_tree(proc.pid)            # the job and its children (outputs are staged: safe)
+                    try:
+                        code = proc.wait(timeout=KILL_WAIT_S)
+                    except subprocess.TimeoutExpired:
+                        hung, code = True, None    # won't die: on a GPU job, a hung driver
+                    break
+        finally:
+            keep_awake(False)
+        if gpu and "gpu_reading" not in j and not hung:
             j["gpu_reading"] = gpu_reading()
+    if hung:
+        msg = f"won't end after a kill ({KILL_WAIT_S} s)" + (": the GPU driver may be hung, reboot the PC" if gpu else "")
+        if gpu:
+            j["gpu_error"] = True
+            set_gpu_error(j, msg)
+        j.update(state="failed", result=msg, pid=None, ended=_stamp())
+        j["history"].append({"time": _stamp(), "event": "hung"})
+        save_job(j)
+        return j
+    if silent and not (yielded or stopped):
+        j["silent"] = j.get("silent", 0) + 1
+        again = j["silent"] <= MAX_INTERRUPTIONS
+        j.update(state="queued" if again else "failed", pid=None, ended=None if again else _stamp(),
+                 result=f"killed: no progress line for {SILENT_S // 60} min" + (" (queued again)" if again else ""))
+        j["history"].append({"time": _stamp(), "event": "silent"})
+        save_job(j)
+        return j
+    if stopped and not timed_out and code not in (EXIT_DONE, EXIT_SKIPPED):
+        minutes = round((_now() - t0) / 60, 2)
+        j.update(state="queued", result=f"stopped: {stopped} (killed after {minutes:.1f} min, queued again)",
+                 pid=None, code=None)
+        j["history"].append({"time": _stamp(), "event": "stopped", "why": stopped})
+        save_job(j)
+        note_stopped(j, stopped)
+        return j
     res = _read(stage / "result.json") or {}
     minutes = round((_now() - t0) / 60, 2)
-    if yielded or (not timed_out and (P.ALWAYS / "STOP").exists() and code not in (EXIT_DONE, EXIT_SKIPPED)):
-        why = yielded or "stopped"
+    if yielded:
+        why = yielded
         j.update(state="queued", result=f"yielded: {why} (killed after {minutes:.1f} min, queued again)",
                  pid=None, code=None, yielded=j.get("yielded", 0) + 1)
         j["history"].append({"time": _stamp(), "event": "yielded", "why": why})
@@ -664,16 +735,28 @@ def run_queue(allow_gpu=False, post=print, limit=None):
     boot = boot_time()
     told = set()
     while limit is None or n < limit:
-        if (P.ALWAYS / "STOP").exists():
-            post("STOP file found: stopping")
+        why = stop_reason()
+        if why:
+            post(f"{why}: stopping")
             break
         block = None
         if HOLD["gpu_error"]:
             block = f"GPU error in {HOLD['gpu_error']['title']}: GPU jobs held until the loop is switched off and on"
         elif allow_gpu:
             block = playing()
+        if not any(q["state"] == "queued" for q in load_jobs()):
+            break
+        ok, disk_msg = disk_ok(post)
+        if not ok:
+            beat("waiting", why=disk_msg)
+            if disk_msg not in told:
+                post("Jobs waiting: " + disk_msg)
+                told.add(disk_msg)
+            break
         j = _runnable(load_jobs(), allow_gpu, block)
         if j is None:
+            if block:
+                beat("waiting", why=block)
             if block and block not in told and any(q["state"] == "queued" and q["kind"] == "gpu" for q in load_jobs()):
                 post(f"GPU jobs waiting: {block}")
                 told.add(block)
@@ -714,6 +797,605 @@ def task_tag_check(sid):
     return EXIT_DONE
 
 
+# ------------------------------------------------------- M5: the switch, heartbeat, watchdog (design 6)
+HEARTBEAT_S = 30             # heartbeat.json at least this often while the supervisor runs
+SILENT_S = 600               # a job that prints nothing for this long is killed and queued again
+KILL_WAIT_S = 30             # a killed job still alive after this: hung (a GPU job: driver hung, GPU held)
+MAX_CRASHES = 3              # supervisor crashes within CRASH_WINDOW_S before the switch shows off
+CRASH_WINDOW_S = 3600
+RESTART_PAUSE_S = 5          # the --on parent waits this long before restarting a crashed supervisor
+SUP_LOG_MAX = 10 * 1024 ** 2  # supervisor.log is rotated (to supervisor.log.1) past this, at each (re)start
+LOG_DAYS = 30                # job logs older than this are removed
+CHILD = False                # this supervisor runs under --on: switching off stops it
+CHILD_CMD = None             # (tests) the command the --on parent runs as its supervisor
+
+
+def switch_path():
+    return P.ALWAYS / "switch.json"
+
+
+def heartbeat_path():
+    return P.ALWAYS / "heartbeat.json"
+
+
+def stopped_path():
+    return P.ALWAYS / "stopped.json"
+
+
+def supervisor_log():
+    return P.ALWAYS / "supervisor.log"
+
+
+def read_switch():
+    return _read(switch_path(), {}) or {}
+
+
+def switch_state():
+    """the switch as the launcher shows it -> {"on": bool, "label": text, ...switch.json}. On only if
+    switch.json says on, it was switched on since this boot, and its --on parent is still running."""
+    s = read_switch()
+    if not s.get("on"):
+        why = s.get("off_reason")
+        label = "off" + (f": {why}" if why and why not in ("switched off", "STOP file") else "")
+        return {**s, "on": False, "label": label}
+    if abs((s.get("boot") or 0) - boot_time()) > 30:
+        return {**s, "on": False, "was_on_at_reboot": True,
+                "label": "off: was on when the PC restarted, press to resume"}
+    if s.get("parent_pid") and not same_process(s.get("parent_pid"), s.get("parent_start")):
+        return {**s, "on": False, "stopped_unexpectedly": True,
+                "label": "off: the loop stopped unexpectedly (see reports/always/supervisor.log)"}
+    return {**s, "on": True, "label": "on"}
+
+
+def stop_reason():
+    """why the supervisor must stop now: the STOP file, or (under --on) the switch is off"""
+    if (P.ALWAYS / "STOP").exists():
+        return "STOP file"
+    if CHILD and not read_switch().get("on"):
+        return "switched off"
+    return None
+
+
+_BEAT = {"t": 0.0, "key": None}
+
+
+def beat(state, job=None, why=None, force=False):
+    """heartbeat.json: what the supervisor is doing (written on a change, else every HEARTBEAT_S)"""
+    key = (state, job["id"] if job else None, why)
+    now = _now()
+    if not force and key == _BEAT["key"] and now - _BEAT["t"] < HEARTBEAT_S:
+        return
+    _BEAT.update(t=now, key=key)
+    hb = {"time": _stamp(now), "t": now, "pid": os.getpid(), "state": state, "why": why,
+          "gpu_error": bool(HOLD["gpu_error"])}
+    if job:
+        hb.update(job=job["title"], kind=job["kind"], job_id=job["id"], job_started=job.get("started"),
+                  job_t0=job.get("_t0"))
+    try:
+        _write(heartbeat_path(), hb)
+    except OSError:
+        pass
+
+
+def status_line():
+    """the launcher's one line: "Learning: on (GPU job: BladeNet retraining, 12 min)", "on, waiting:
+    Roblox is open", "on, GPU error", "off", "off: was on when the PC restarted, press to resume" ..."""
+    st = switch_state()
+    if not st["on"]:
+        return "Learning: " + st["label"]
+    hb = _read(heartbeat_path(), {}) or {}
+    if not hb or _now() - (hb.get("t") or 0) > 3 * HEARTBEAT_S:
+        return "Learning: on (starting)"
+    if hb.get("gpu_error"):
+        return "Learning: on, GPU error (GPU jobs held until you switch off and on)"
+    if hb.get("state") == "running":
+        try:
+            mins = (_now() - dt.datetime.strptime(hb.get("job_started") or "", "%Y-%m-%d %H:%M:%S").timestamp()) / 60
+        except ValueError:
+            mins = 0
+        return f"Learning: on ({'GPU' if hb.get('kind') == 'gpu' else 'CPU'} job: {hb.get('job')}, {mins:.0f} min)"
+    if hb.get("state") == "waiting":
+        return f"Learning: on, waiting: {hb.get('why')}"
+    return "Learning: on, idle (nothing new to learn from)"
+
+
+def note_stopped(job, why):
+    """a job killed by switching off: the next switch-on reports it (it is already queued again)"""
+    lst = _read(stopped_path(), []) or []
+    lst.append({"id": job["id"], "title": job["title"], "why": why, "time": _stamp()})
+    _write(stopped_path(), lst)
+
+
+def keep_awake(on):
+    """while a job runs, Windows doesn't sleep (the display may still turn off); released when idle"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
+    except Exception:  # noqa: BLE001  (never stop a job over this)
+        pass
+
+
+def _rotate(path, limit=SUP_LOG_MAX):
+    try:
+        if path.stat().st_size > limit:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+
+
+def free_gb(path=None):
+    try:
+        return shutil.disk_usage(path or P.ROOT).free / 1e9
+    except OSError:
+        return float("inf")
+
+
+def run_on(post=print):
+    """--on: the thin parent. Writes switch.json, runs the supervisor as its child and restarts it if it
+    crashes (at most MAX_CRASHES times in CRASH_WINDOW_S; then the switch shows off). Ends when the
+    switch goes off (button, --off, STOP file). Imports nothing but the standard library."""
+    st = switch_state()
+    if st["on"]:
+        post(f"The always-on loop is already on (since {st.get('since')}).")
+        return 0
+    P.ALWAYS.mkdir(parents=True, exist_ok=True)
+    (P.ALWAYS / "STOP").unlink(missing_ok=True)          # pressing on overrides an old STOP file
+    stopped = _read(stopped_path(), []) or []
+    stopped_path().unlink(missing_ok=True)
+    sw = {"on": True, "since": _stamp(), "t0": _now(), "boot": boot_time(), "parent_pid": os.getpid(),
+          "parent_start": proc_start(os.getpid()), "crashes": [], "disk_start_gb": round(free_gb(), 1),
+          "resumed": stopped, "was_on_at_reboot": bool(st.get("was_on_at_reboot"))}
+    _write(switch_path(), sw)
+    post("Always-on learning: ON." + (f" Queued again after the last switch-off: "
+                                      + ", ".join(f"{x['title']} ({x['id']})" for x in stopped) if stopped else ""))
+    crashes = []
+    while True:
+        _rotate(supervisor_log())
+        cmd = CHILD_CMD or [sys.executable, str(pathlib.Path(__file__).resolve()), "--watch", "--child"]
+        with open(supervisor_log(), "a", encoding="utf-8") as lf:
+            lf.write(f"== {_stamp()} supervisor start\n")
+            lf.flush()
+            child = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, cwd=str(P.ROOT),
+                                     env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            sw = read_switch()
+            if sw.get("on"):
+                sw.update(child_pid=child.pid, child_start=proc_start(child.pid))
+                _write(switch_path(), sw)
+            while True:
+                try:
+                    code = child.wait(timeout=1.0)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if not read_switch().get("on"):
+                    try:                                   # it stops by itself within a few seconds
+                        code = child.wait(timeout=KILL_WAIT_S)
+                    except subprocess.TimeoutExpired:
+                        kill_tree(child.pid)
+                        code = child.wait()
+                    break
+        sw = read_switch()
+        if not sw.get("on") or code == 0:
+            break
+        now = _now()
+        crashes = [c for c in crashes if now - c["t"] < CRASH_WINDOW_S]
+        try:
+            tail = supervisor_log().read_text(encoding="utf-8", errors="replace").splitlines()[-25:]
+        except OSError:
+            tail = []
+        crashes.append({"t": now, "time": _stamp(now), "code": code, "tail": tail})
+        sw["crashes"] = sw.get("crashes", []) + [crashes[-1]]
+        if len(crashes) >= MAX_CRASHES:
+            sw.update(on=False, off_reason=f"crashed {MAX_CRASHES} times in an hour", off_at=_stamp())
+            _write(switch_path(), sw)
+            post(f"The supervisor crashed {MAX_CRASHES} times in an hour: switched off (see the run report).")
+            break
+        _write(switch_path(), sw)
+        post(f"The supervisor stopped (exit {code}): restarting it in {RESTART_PAUSE_S} s")
+        time.sleep(RESTART_PAUSE_S)
+    sw = read_switch()
+    if sw.get("on"):                                       # ended cleanly but still marked on (STOP file)
+        sw.update(on=False, off_reason=sw.get("off_reason") or "STOP file", off_at=_stamp())
+        _write(switch_path(), sw)
+    try:
+        f = write_report("run", since=sw.get("t0"), switch=sw)
+        post(f"Run report: {f.relative_to(P.ROOT).as_posix()}")
+    except Exception as e:  # noqa: BLE001
+        post(f"(run report failed: {e!r})")
+    return 0
+
+
+def run_off(why="switched off", post=print, wait=10.0):
+    """--off: the switch goes off; the supervisor stops its job (queued again) within a few seconds"""
+    sw = read_switch()
+    if not sw.get("on"):
+        post("The always-on loop is already off.")
+        return 0
+    sw.update(on=False, off_reason=why, off_at=_stamp())
+    _write(switch_path(), sw)
+    t_end = _now() + wait
+    while _now() < t_end and sw.get("parent_pid") and same_process(sw.get("parent_pid"), sw.get("parent_start")):
+        time.sleep(0.2)
+    post("Always-on learning: OFF.")
+    return 0
+
+
+def launch_on(python=None, cmd=None):
+    """the launcher's button: start `--on` as its own process (it outlives the launcher). -> Popen"""
+    cmd = cmd or [python or lab_python(), str(pathlib.Path(__file__).resolve()), "--on"]
+    P.ALWAYS.mkdir(parents=True, exist_ok=True)
+    kw = {"cwd": str(P.ROOT), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        kw["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000   # DETACHED, NEW_PROCESS_GROUP, NO_WINDOW
+    else:
+        kw["start_new_session"] = True
+    return subprocess.Popen(cmd, **kw)
+
+
+def toggle(python=None):
+    """the launcher's button press: on -> off, off -> on. -> the new state ("on" / "off")"""
+    if switch_state()["on"]:
+        run_off(post=lambda *a: None, wait=0)
+        return "off"
+    launch_on(python)
+    return "on"
+
+
+# ------------------------------------------------------------------- M5: disk rules (design 6)
+MIN_FREE_GB = 10.0           # before every job (night school's default)
+BUDGET_GB = 30.0             # the loop's own folders in total (a setting)
+KEEP_REJECTED = 5            # = akayuki_promote.KEEP_REJECTED
+KEEP_BACKUPS = 5             # = akayuki_night.KEEP_BACKUPS
+UNUSABLE_DAYS = 14
+
+
+def frame_cache():
+    return P.DEBUG / "frame_cache"
+
+
+def _size(path):
+    path = pathlib.Path(path)
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    if path.exists():
+        for f in path.rglob("*"):
+            try:
+                if f.is_file():
+                    total += f.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _versions_root():
+    """= akayuki_promote.versions_root (this file imports no project module but akayuki_paths)"""
+    if P.PACK_DIR is not None and P.PACK.get("locked", True):
+        return P.PACK_DIR / "mine"
+    return P.MODELS
+
+
+def _rejected_weights():
+    """[(folder, [weight files])] of rejected challengers, newest last, per model name"""
+    root = _versions_root()
+    ch = _read(root / "champions.json", {}) or {}
+    used = set()
+    for c in ch.values():
+        used |= {c.get("version")} | set(c.get("previous", []))
+    groups = {}
+    if root.exists():
+        for d in root.iterdir():
+            m = re.fullmatch(r"(.+)_v(\d+)", d.name)
+            if not (m and d.is_dir()) or d.name in used:
+                continue
+            if (_read(d / "metrics.json", {}) or {}).get("decision") != "keep":
+                continue
+            w = [f for f in d.iterdir() if f.suffix in (".pt", ".onnx")]
+            groups.setdefault(m.group(1), []).append((int(m.group(2)), d, w))
+    return {k: [(d, w) for _, d, w in sorted(v)] for k, v in groups.items()}
+
+
+def _backup_groups():
+    """backups/models/<name>_YYYYmmdd_HHMM<suffix> by model, oldest first (damaged copies not included)"""
+    folder = P.BACKUPS / "models"
+    groups = {}
+    if folder.exists():
+        for f in folder.iterdir():
+            m = re.fullmatch(r"(.+)_(\d{8}_\d{4})(\.[^.]+)", f.name)
+            if m and "_damaged_" not in f.name and f.is_file():
+                groups.setdefault((m.group(1), m.group(3)), []).append(f)
+    return {k: sorted(v) for k, v in groups.items()}
+
+
+def loop_usage():
+    """bytes per part of the loop's own budget (design 6). Your footage is not part of it."""
+    jobs = {j["id"]: j for j in load_jobs()}
+    stage = sum(_size(d) for d in P.ALWAYS_STAGE.glob("*")) if P.ALWAYS_STAGE.exists() else 0
+    return {"frame cache": _size(frame_cache()),
+            "job staging": stage,
+            "self-labelled frames": sum(f.stat().st_size for f in P.FRAMES.glob("self_*") if f.is_file())
+            if P.FRAMES.exists() else 0,
+            "rejected challengers": sum(_size(f) for v in _rejected_weights().values() for _, w in v for f in w),
+            "model backups": sum(f.stat().st_size for v in _backup_groups().values() for f in v),
+            "_jobs": len(jobs)}
+
+
+def prune_budget(budget_gb=None, post=print):
+    """over the budget: prune in the design's order (frame cache, staging of finished jobs, rejected
+    weights beyond KEEP_REJECTED, backups beyond KEEP_BACKUPS) until under it. Never footage, never
+    labels, never a champion. -> [notes]"""
+    budget = (BUDGET_GB if budget_gb is None else budget_gb) * 1e9
+
+    def total():
+        u = loop_usage()
+        return sum(v for k, v in u.items() if not k.startswith("_"))
+    notes = []
+    if total() <= budget:
+        return notes
+    if frame_cache().exists():
+        n = _size(frame_cache())
+        shutil.rmtree(frame_cache(), ignore_errors=True)
+        notes.append(f"frame cache ({n / 1e9:.1f} GB)")
+    if total() > budget and P.ALWAYS_STAGE.exists():
+        states = {j["id"]: j["state"] for j in load_jobs()}
+        freed = 0
+        for d in sorted(P.ALWAYS_STAGE.iterdir()):
+            if d.is_dir() and states.get(d.name) in ("done", "failed", None):
+                for f in d.rglob("*"):
+                    if f.is_file() and f.name != "result.json":      # the result stays (status reads it)
+                        freed += f.stat().st_size
+                        f.unlink()
+        notes.append(f"staging of finished jobs ({freed / 1e9:.1f} GB)")
+    if total() > budget:
+        freed = 0
+        for name, lst in _rejected_weights().items():
+            for d, w in lst[:-KEEP_REJECTED] if KEEP_REJECTED else lst:
+                for f in w:
+                    freed += f.stat().st_size
+                    f.unlink()
+        notes.append(f"rejected challengers' weights beyond the newest {KEEP_REJECTED} ({freed / 1e9:.1f} GB)")
+    if total() > budget:
+        freed = 0
+        for lst in _backup_groups().values():
+            for f in lst[:-KEEP_BACKUPS]:
+                freed += f.stat().st_size
+                f.unlink()
+        notes.append(f"model backups beyond the newest {KEEP_BACKUPS} each ({freed / 1e9:.1f} GB)")
+    for n in notes:
+        post("Disk budget: pruned " + n)
+    return notes
+
+
+def disk_ok(post=print):
+    """before every job: enough free space? Prunes the loop's own folders if over budget or short.
+    -> (ok, message)"""
+    if free_gb() >= MIN_FREE_GB and sum(v for k, v in loop_usage().items() if not k.startswith("_")) <= BUDGET_GB * 1e9:
+        return True, ""
+    prune_budget(0 if free_gb() < MIN_FREE_GB else None, post)
+    gb = free_gb()
+    if gb >= MIN_FREE_GB:
+        return True, ""
+    u = loop_usage()
+    big = ", ".join(f"{k} {v / 1e9:.1f} GB" for k, v in sorted(u.items(), key=lambda kv: -kv[1]) if not k.startswith("_"))
+    return False, (f"disk short: {gb:.1f} GB free (jobs need {MIN_FREE_GB:.0f} GB). The loop's own folders: {big}. "
+                   "Your footage is never deleted for space")
+
+
+def unusable_registry():
+    return P.UNUSABLE / "unusable.json"
+
+
+def purge_unusable(now=None, post=print):
+    """footage moved to data/unusable/ is deleted UNUSABLE_DAYS after the move, unless you moved it
+    back (then it is just forgotten). Only the video and its .times.npy. -> [notes]"""
+    reg = _read(unusable_registry(), {}) or {}
+    if not reg:
+        return []
+    now = _now() if now is None else now
+    notes, changed = [], False
+    for name, e in list(reg.items()):
+        f = P.UNUSABLE / name
+        if e.get("deleted"):
+            continue
+        if not f.exists():
+            del reg[name]
+            changed = True
+            notes.append(f"{name}: no longer in data/unusable (moved back?): forgotten")
+            continue
+        if now >= e.get("delete_after_t", float("inf")):
+            for g in (f, f.with_suffix(".times.npy")):
+                g.unlink(missing_ok=True)
+            e.update(deleted=_stamp(now))
+            changed = True
+            notes.append(f"{name}: deleted ({UNUSABLE_DAYS} days after it was moved: {e.get('reason')})")
+    if changed:
+        _write(unusable_registry(), reg)
+    for n in notes:
+        post("Unusable footage: " + n)
+    return notes
+
+
+def prune_logs(now=None):
+    now = _now() if now is None else now
+    n = 0
+    if P.ALWAYS_LOGS.exists():
+        for f in P.ALWAYS_LOGS.glob("*.log"):
+            try:
+                if now - f.stat().st_mtime > LOG_DAYS * 86400:
+                    f.unlink()
+                    n += 1
+            except OSError:
+                pass
+    return n
+
+
+# ------------------------------------------------------------------ M5: reports (design 6)
+MORNING_AT = (7, 30)
+REPORT_SECTIONS = ("Jobs", "Promotions and rejections", "Rollbacks", "GPU", "Disk", "Sessions",
+                   "Pseudo-label precision", "Review queue", "Unusable footage")
+
+
+def _t(stamp):
+    try:
+        return dt.datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def write_report(kind, since=None, until=None, switch=None):
+    """reports/always/morning_<date>.md or run_<date>_<time>.md: what the loop did since `since`
+    (design 6). Every section is always there, saying "none" or "not built yet" when empty."""
+    until = _now() if until is None else until
+    since = until - 86400 if since is None else since
+    sw = read_switch() if switch is None else switch
+
+    def inside(stamp):
+        t = _t(stamp)
+        return t is not None and since <= t <= until
+    jobs = load_jobs()
+    L = [f"# Always-on learning: {'morning report' if kind == 'morning' else 'run report'} "
+         f"{dt.datetime.fromtimestamp(until):%Y-%m-%d %H:%M}",
+         "", f"Covers {_stamp(since)} to {_stamp(until)}."
+         + (f" Switched off: {sw.get('off_reason')}." if kind == "run" and sw.get("off_reason") else ""), ""]
+    # jobs
+    from collections import Counter
+    ev = Counter()
+    mins = Counter()
+    lines = []
+    for j in jobs:
+        for h in j.get("history", []):
+            if inside(h.get("time")):
+                e = h.get("event")
+                e = "skipped" if e == "done" and str(j.get("result", "")).startswith("skipped") else e
+                ev[e] += 1
+                if e in ("done", "skipped", "failed"):
+                    mins[e] += j.get("minutes") or 0
+                    lines.append(f"- {j['title']}" + (f" ({j['session']})" if j.get("session") else "")
+                                 + f": {e}, {j.get('minutes') or 0:.1f} min. {j.get('result') or ''}")
+    L += ["## Jobs", ""]
+    L.append(", ".join(f"{k} {ev[k]}" + (f" ({mins[k]:.0f} min)" if mins[k] else "")
+                       for k in ("done", "skipped", "failed", "yielded", "stopped", "silent", "interrupted")
+                       if ev[k]) or "none")
+    L += lines[-40:] + [""]
+    # promotions
+    hist = []
+    try:
+        for ln in (P.ALWAYS / "metrics_history.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                h = json.loads(ln)
+            except ValueError:
+                continue
+            if inside(h.get("time")):
+                hist.append(h)
+    except OSError:
+        pass
+    L += ["## Promotions and rejections", ""]
+    pr = [h for h in hist if h.get("role") in ("challenger", "baseline", "decision", "experiment")]
+    L += [f"- {h.get('model')} {h.get('version') or ''}: {h.get('decision')}, {h.get('metric')} "
+          + (f"{h['value']:.3f}" if isinstance(h.get("value"), (int, float)) else "-")
+          + (f" (95 % CI of the gain {h['ci_low']:+.3f}..{h['ci_high']:+.3f})" if h.get("ci_low") is not None else "")
+          + (f", n {h['n']}" if h.get("n") is not None else "") for h in pr] or ["none"]
+    L += ["", "## Rollbacks", ""]
+    L += [f"- {h.get('model')}: back to {h.get('version')} ({h.get('why')})" for h in hist
+          if h.get("decision") == "rollback"] or ["none"]
+    # GPU
+    L += ["", "## GPU", ""]
+    errs = []
+    cur = _read(gpu_error_path())
+    if cur and inside(cur.get("time")):
+        errs.append(cur)
+    try:
+        for ln in (P.ALWAYS / "gpu_error_history.jsonl").read_text(encoding="utf-8").splitlines():
+            e = json.loads(ln)
+            if inside(e.get("time")):
+                errs.append(e)
+    except (OSError, ValueError):
+        pass
+    L += [f"- GPU error in {e.get('title')} at {e.get('time')}: {str(e.get('error'))[-200:]}" for e in errs] \
+        or ["- no GPU errors"]
+    reads = [j["gpu_reading"] for j in jobs if j.get("gpu_reading") and inside(j["gpu_reading"].get("time"))]
+    if reads:
+        L.append(f"- peak {max(r['temp_c'] for r in reads):.0f} C, {max(r['power_w'] for r in reads):.0f} W "
+                 f"({len(reads)} readings)")
+    else:
+        L.append("- no nvidia-smi readings")
+    rb = [j for j in jobs for h in j.get("history", []) if inside(h.get("time")) and "reboot during GPU" in str(h.get("why"))]
+    L.append(f"- reboot during a GPU job: {', '.join(j['title'] for j in rb)}" if rb else "- no reboot during a GPU job")
+    # disk
+    L += ["", "## Disk", ""]
+    L.append(f"- free at the start: {sw.get('disk_start_gb', '?')} GB; now: {free_gb():.1f} GB")
+    u = loop_usage()
+    L.append("- the loop's own folders: " + ", ".join(f"{k} {v / 1e9:.2f} GB" for k, v in u.items()
+                                                      if not k.startswith("_")) + f" (budget {BUDGET_GB:.0f} GB)")
+    # sessions
+    L += ["", "## Sessions", ""]
+    ss = (_read(sessions_file(), {}) or {}).get("sessions", {})
+    got = [k for k, v in ss.items() if inside(v.get("found"))]
+    L.append("- processed: " + (", ".join(got) if got else "none new"))
+    unt = []
+    for j in jobs:
+        if j["title"] == "Tag check" and j["state"] == "done":
+            if (_read(P.ALWAYS_STAGE / j["id"] / "result.json", {}) or {}).get("untagged"):
+                unt.append(j["session"])
+    L.append("- untagged (please tag in legacy_meta.json / meta.json): " + (", ".join(sorted(set(unt))) or "none"))
+    L.append("- drift alarms: none (drift checks come with M7)")
+    L += ["", "## Pseudo-label precision", "", "not measured yet (the audits come with M8)"]
+    L += ["", "## Review queue", "", "not built yet (M11)"]
+    L += ["", "## Unusable footage", ""]
+    reg = _read(unusable_registry(), {}) or {}
+    L += [f"- {n}: moved {e.get('moved')} ({e.get('reason')}); "
+          + (f"deleted {e['deleted']}" if e.get("deleted") else f"will be deleted on {e.get('delete_after')} "
+             "unless you move it back") for n, e in sorted(reg.items())] or ["none"]
+    if kind == "run":
+        if sw.get("resumed"):
+            L += ["", "Queued again at switch-on (stopped by the switch-off before): "
+                  + ", ".join(f"{x['title']} ({x['id']})" for x in sw["resumed"])]
+        if sw.get("crashes"):
+            L += ["", "## Supervisor crashes", ""]
+            for c in sw["crashes"]:
+                L += [f"- {c.get('time')}: exit {c.get('code')}", "```", *c.get("tail", [])[-15:], "```"]
+    P.ALWAYS.mkdir(parents=True, exist_ok=True)
+    name = (f"morning_{dt.datetime.fromtimestamp(until):%Y-%m-%d}.md" if kind == "morning"
+            else f"run_{dt.datetime.fromtimestamp(until):%Y%m%d_%H%M%S}.md")
+    f = P.ALWAYS / name
+    tmp = f.with_name(f.name + ".tmp")
+    tmp.write_text("\n".join(L) + "\n", encoding="utf-8")
+    os.replace(tmp, f)
+    return f
+
+
+def maybe_morning(now=None):
+    """07:30 local, once a day, while the loop is on -> path or None"""
+    now = _now() if now is None else now
+    d = dt.datetime.fromtimestamp(now)
+    if (d.hour, d.minute) < MORNING_AT:
+        return None
+    f = P.ALWAYS / f"morning_{d:%Y-%m-%d}.md"
+    if f.exists():
+        return None
+    prev = sorted(P.ALWAYS.glob("morning_*.md"))
+    since = prev[-1].stat().st_mtime if prev else now - 86400
+    return write_report("morning", since=max(since, now - 7 * 86400), until=now)
+
+
+def report_line():
+    """one line from the newest report, for the launcher"""
+    reps = sorted(P.ALWAYS.glob("morning_*.md")) + sorted(P.ALWAYS.glob("run_*.md")) if P.ALWAYS.exists() else []
+    if not reps:
+        return ""
+    f = max(reps, key=lambda x: x.stat().st_mtime)
+    try:
+        lines = f.read_text(encoding="utf-8").splitlines()
+        jobs = lines[lines.index("## Jobs") + 2]
+    except (OSError, ValueError, IndexError):
+        return f.name
+    return f"{f.stem.replace('_', ' ')}: jobs {jobs}"
+
+
 # --------------------------------------------------------------------------- the lock
 class AlreadyRunning(RuntimeError):
     pass
@@ -746,6 +1428,13 @@ class SupervisorLock:
 
 # --------------------------------------------------------------------------- status
 def status(post=print):
+    post(status_line())
+    st = switch_state()
+    if st.get("resumed") and st["on"]:
+        post("  queued again at switch-on: " + ", ".join(f"{x['title']} ({x['id']})" for x in st["resumed"]))
+    rl = report_line()
+    if rl:
+        post("  " + rl)
     jobs = load_jobs()
     from collections import Counter
     c = Counter(j["state"] for j in jobs)
@@ -764,39 +1453,66 @@ def status(post=print):
 
 
 def main(argv=None):
-    global FORCE
+    global FORCE, CHILD
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--on", action="store_true", help="switch the loop on (what the launcher button does); "
+                   "it keeps running after you close the launcher, and stays off after a reboot")
+    g.add_argument("--off", action="store_true", help="switch it off: the running job stops and is queued again")
     g.add_argument("--once", action="store_true", help="one sweep, run what's runnable, exit")
     g.add_argument("--watch", action="store_true", help="sweep every 60 s until Ctrl+C or reports/always/STOP")
     g.add_argument("--status", action="store_true")
     g.add_argument("--task", nargs="+", metavar="ARG", help=argparse.SUPPRESS)
+    ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)      # run by --on
     ap.add_argument("--no-gpu", action="store_true", help="CPU jobs only (GPU jobs stay queued)")
     ap.add_argument("--gpu", action="store_true", help=argparse.SUPPRESS)       # (M2's opt-in; now the default)
     ap.add_argument("--force", action="store_true", help="night steps run even if their inputs haven't changed")
     a = ap.parse_args(argv)
     FORCE = a.force
+    CHILD = a.child
     if a.task:
         if a.task[0] == "tag_check":
             return task_tag_check(a.task[1])
         raise SystemExit(f"unknown task {a.task[0]}")
+    if a.on:
+        return run_on()
+    if a.off:
+        return run_off()
     if a.status:
         status()
         return 0
     try:
         with SupervisorLock():
             new_run()
+            beat("starting", force=True)
             for n in recover():
-                print("recovered:", n)
+                print("recovered:", n, flush=True)
             first = True
             while True:
                 for q in scan(catchup=first):
-                    print("queued:", q)
+                    print("queued:", q, flush=True)
                 first = False
-                run_queue(allow_gpu=not a.no_gpu)
-                if a.once or (P.ALWAYS / "STOP").exists():
+                purge_unusable()
+                prune_logs()
+                run_queue(allow_gpu=not a.no_gpu, post=lambda m: print(m, flush=True))
+                if CHILD:
+                    maybe_morning()
+                why = stop_reason()
+                if a.once or why:
                     break
-                time.sleep(POLL_S)
+                beat("idle")
+                t_next = _now() + POLL_S
+                while _now() < t_next and not stop_reason():
+                    beat("idle")
+                    time.sleep(1.0)
+                if stop_reason():
+                    break
+            why = stop_reason()
+            if CHILD and why == "STOP file":           # the STOP file does what the button does
+                sw = read_switch()
+                sw.update(on=False, off_reason="STOP file", off_at=_stamp())
+                _write(switch_path(), sw)
+            beat("stopped", why=why, force=True)
     except AlreadyRunning as e:
         print(e)
         return 3

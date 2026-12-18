@@ -46,3 +46,9 @@ reports/always/STOP
 reports/always/gpu.lease
 reports/always/gpu_error*.json
 reports/always/gpu_error_history.jsonl
+reports/always/switch.json
+reports/always/heartbeat.json
+reports/always/stopped.json
+reports/always/supervisor.log*
+# completely unusable footage waiting out its 14 days (design 6, decision 3)
+data/unusable/

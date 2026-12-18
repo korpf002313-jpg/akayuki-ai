@@ -132,6 +132,7 @@ REPORTS_PROFILES = REPORTS / "profiles"            # akayuki_check.py --profile 
 ALWAYS = REPORTS / "always"                        # akayuki_always.py (always-on learning loop)
 ALWAYS_JOBS = ALWAYS / "jobs"                      # one JSON per job, written only by the supervisor
 ALWAYS_LOGS = ALWAYS / "logs"                      # one log per job
+UNUSABLE = DATA / "unusable"                       # footage the loop found completely unusable (deleted after 14 days)
 
 ASSETS = ROOT / "assets"
 CALIB = ASSETS / "calib"
