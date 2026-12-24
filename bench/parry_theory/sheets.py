@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 S = pathlib.Path(sys.argv[1])
-ROOT = pathlib.Path(r"C:\Users\korpf\Downloads\Akayuki AI")
+ROOT = pathlib.Path(__file__).resolve().parents[2]
 only = set(sys.argv[2:])
 d = json.loads((S / "contacts.json").read_text())
 (S / "sheets").mkdir(exist_ok=True)

@@ -435,7 +435,7 @@ py -3.15 -m venv --system-site-packages $env:TEMP\akayuki-sk
 & "$env:TEMP\akayuki-sk\Scripts\python.exe" -m pip install scikit-learn
 ```
 ```powershell
-cd "C:\Users\korpf\Downloads\Akayuki AI\tests\verify"; & "$env:TEMP\akayuki-sk\Scripts\python.exe" -I t17_mouse_actions.py
+cd "<project folder>\tests\verify"; & "$env:TEMP\akayuki-sk\Scripts\python.exe" -I t17_mouse_actions.py
 ```
 
 ---

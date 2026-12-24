@@ -244,7 +244,7 @@ def analyse(sw_path, hud_rows, hud_events, version, name):
 if __name__ == "__main__":
     import glob
     S = pathlib.Path(sys.argv[1])
-    ROOT = pathlib.Path(r"C:\Users\korpf\Downloads\Akayuki AI")
+    ROOT = pathlib.Path(__file__).resolve().parents[2]
     vers = {"session_20261126_011156": "1.4.2", "session_20261125_195556": "1.4.2",
             "session_20261130_205123": "1.4.4", "session_20261130_210506": "1.4.4", "session_20261130_212108": "1.4.4",
             "raw_20261201_193435": "1.4.4", "raw_20261202_190229__crf14": "1.4.4", "raw_20261202_191503__crf14": "1.4.4",

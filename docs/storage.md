@@ -117,11 +117,11 @@ torchvision, which only the training venv has).
 4. Existing v2 clip shards can be re-packed to the zip layout losslessly (-19%), but on your PC
    only; in git it adds quota. Not written: ask if you want a `--repack` tool.
 
-Could not measure on your PC (DESKTOP-HDVBNRR didn't answer a folder listing), so local disk use
+Could not measure on your PC (it didn't answer a folder listing), so local disk use
 outside git (raw mkv originals, `debug/`, caches) isn't in this report. To see it:
 
 ```powershell
-Get-ChildItem "C:\Users\korpf\Downloads\Akayuki AI" -Directory | ForEach-Object {
+Get-ChildItem "<project folder>" -Directory | ForEach-Object {
   [pscustomobject]@{Folder=$_.Name; GB=[math]::Round((Get-ChildItem $_.FullName -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum/1GB,2)} } | Sort-Object GB -Descending
 .venv-live\Scripts\python bench\storage_bench.py --out bench\storage_pc.json
 ```
