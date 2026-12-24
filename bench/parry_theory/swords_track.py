@@ -7,7 +7,7 @@ import time
 import numpy as np
 import torch
 
-ROOT = pathlib.Path(r"C:\Users\korpf\Downloads\Akayuki AI")
+ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import akayuki_swordyolo as SY  # noqa: E402
 import akayuki_videoread as VR  # noqa: E402

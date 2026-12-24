@@ -1,7 +1,7 @@
 task: pose
 mode: train
-model: C:\Users\korpf\Downloads\Akayuki AI\weights\yolo26n-pose.pt
-data: C:\Users\korpf\Downloads\Akayuki AI\data\sword_compare\yolo\data.yaml
+model: weights\yolo26n-pose.pt
+data: data\sword_compare\yolo\data.yaml
 epochs: 150
 time: null
 patience: 40
@@ -12,7 +12,7 @@ save_period: -1
 cache: false
 device: "0"
 workers: 4
-project: C:\Users\korpf\Downloads\Akayuki AI\data\sword_compare\runs
+project: data\sword_compare\runs
 name: yolo26n-pose_640
 exist_ok: true
 pretrained: true
@@ -113,4 +113,4 @@ auto_augment: randaugment
 erasing: 0.4
 cfg: null
 tracker: tracktrack.yaml
-save_dir: C:\Users\korpf\Downloads\Akayuki AI\data\sword_compare\runs\yolo26n-pose_640
+save_dir: data\sword_compare\runs\yolo26n-pose_640

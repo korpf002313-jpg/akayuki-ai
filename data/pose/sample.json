@@ -3,7 +3,7 @@
  "made": "2026-12-02 19:26",
  "args": {
   "n": 600,
-  "out": "C:\\Users\\korpf\\Downloads\\Akayuki AI\\data\\pose",
+  "out": "data\\pose",
   "videos": null,
   "every": 1.0,
   "per_video": 600,

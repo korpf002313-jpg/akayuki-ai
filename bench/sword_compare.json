@@ -1,6 +1,6 @@
 {
  "snapshot": {
-  "from": "C:\\Users\\korpf\\Downloads\\Akayuki AI\\data\\blade_frames\\labels.json",
+  "from": "data\\blade_frames\\labels.json",
   "taken": "2026-12-09 14:35",
   "frames": 814,
   "val": 126,

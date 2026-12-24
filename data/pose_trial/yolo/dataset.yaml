@@ -1,7 +1,7 @@
 # Akayuki 'fighter' pose model: YOLO26n-pose, design 4.2 / Prompt 3.
 # Built by pose/build_dataset.py from your corrected labels; train.py writes a copy of this
 # file into each build with 'path' set to that build's absolute folder.
-path: C:/Users/korpf/Downloads/Akayuki AI/data/pose_trial/yolo
+path: data/pose_trial/yolo
 train: images/train
 val: images/val
 

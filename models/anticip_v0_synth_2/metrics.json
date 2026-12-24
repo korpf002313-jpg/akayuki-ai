@@ -23,7 +23,7 @@
  },
  "config": {
   "synth": true,
-  "synth_dir": "C:\\Users\\korpf\\Downloads\\Akayuki AI\\.claude\\worktrees\\prompt6-anticip-9a21fa\\debug\\anticip_synth",
+  "synth_dir": ".claude\\worktrees\\prompt6-anticip-9a21fa\\debug\\anticip_synth",
   "synth_swings": 70,
   "train": null,
   "heldout": null,
